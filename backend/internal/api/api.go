@@ -1,8 +1,10 @@
+
 package api
 
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"example.com/room-booking/internal/repository"
@@ -12,32 +14,60 @@ import (
 
 const cookieName = "room_session"
 
-type Handler struct{ service *service.Service }
+type Handler struct {
+	service *service.Service
+}
 
-func New(s *service.Service) *Handler { return &Handler{service: s} }
+func New(s *service.Service) *Handler {
+	return &Handler{service: s}
+}
 
 func (h *Handler) Register(e *echo.Echo) {
-	e.GET("/health", func(c echo.Context) error { return c.JSON(http.StatusOK, map[string]string{"status": "ok"}) })
+	e.GET("/health", func(c echo.Context) error {
+		return c.JSON(http.StatusOK, map[string]string{"status": "ok"})
+	})
+
 	e.GET("/users", h.users)
 	e.POST("/session", h.login)
+
 	authorized := e.Group("", h.requireSession)
+
 	authorized.GET("/session", h.session)
 	authorized.DELETE("/session", h.logout)
+
 	authorized.GET("/rooms", h.rooms)
+	authorized.GET("/rooms/available", h.availableRooms)
+
 	authorized.GET("/rooms/:id", h.room)
 	authorized.PATCH("/rooms/:id", h.updateRoom)
+
 	authorized.GET("/rooms/:id/bookings", h.bookings)
+	authorized.POST("/rooms/:id/bookings", h.createBooking)
+
 	authorized.GET("/calendar-events", h.calendarEvents)
 }
 
 func respondError(c echo.Context, err error) error {
 	switch {
 	case errors.Is(err, repository.ErrNotFound):
-		return c.JSON(http.StatusNotFound, map[string]string{"error": "not found"})
+		return c.JSON(http.StatusNotFound, map[string]string{
+			"error": "not found",
+		})
+
 	case errors.Is(err, service.ErrInvalid):
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid input"})
+		return c.JSON(http.StatusBadRequest, map[string]string{
+			"error": "invalid input",
+		})
+
+	case errors.Is(err, repository.ErrConflict):
+		return c.JSON(http.StatusConflict, map[string]string{
+			"error": "booking time conflicts with an existing reservation",
+		})
+
 	default:
-		return c.JSON(http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return c.JSON(http.StatusInternalServerError, map[string]string{
+			"error": "internal error",
+		})
 	}
 }
 
@@ -46,14 +76,23 @@ func token(c echo.Context) string {
 	if err != nil {
 		return ""
 	}
+
 	return cookie.Value
 }
 
 func (h *Handler) requireSession(next echo.HandlerFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		if _, err := h.service.SessionUser(c.Request().Context(), token(c)); err != nil {
-			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+		_, err := h.service.SessionUser(
+			c.Request().Context(),
+			token(c),
+		)
+
+		if err != nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{
+				"error": "sign in required",
+			})
 		}
+
 		return next(c)
 	}
 }
@@ -63,37 +102,74 @@ func (h *Handler) users(c echo.Context) error {
 	if err != nil {
 		return respondError(c, err)
 	}
-	return c.JSON(http.StatusOK, map[string]any{"data": users})
+
+	return c.JSON(http.StatusOK, map[string]any{
+		"data": users,
+	})
 }
 
 func (h *Handler) login(c echo.Context) error {
 	var input struct {
 		UserID string `json:"userId"`
 	}
+
 	if err := c.Bind(&input); err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return c.JSON(http.StatusBadRequest, map[string]string{
+			"error": "invalid JSON",
+		})
 	}
-	user, secret, err := h.service.Login(c.Request().Context(), input.UserID)
+
+	user, secret, err := h.service.Login(
+		c.Request().Context(),
+		input.UserID,
+	)
 	if err != nil {
 		return respondError(c, err)
 	}
-	c.SetCookie(&http.Cookie{Name: cookieName, Value: secret, Path: "/api", HttpOnly: true, SameSite: http.SameSiteLaxMode, Expires: time.Now().Add(7 * 24 * time.Hour)})
+
+	c.SetCookie(&http.Cookie{
+		Name:     cookieName,
+		Value:    secret,
+		Path:     "/api",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Expires:  time.Now().Add(7 * 24 * time.Hour),
+	})
+
 	return c.JSON(http.StatusOK, user)
 }
 
 func (h *Handler) session(c echo.Context) error {
-	user, err := h.service.SessionUser(c.Request().Context(), token(c))
+	user, err := h.service.SessionUser(
+		c.Request().Context(),
+		token(c),
+	)
 	if err != nil {
-		return c.JSON(http.StatusUnauthorized, map[string]string{"error": "sign in required"})
+		return c.JSON(http.StatusUnauthorized, map[string]string{
+			"error": "sign in required",
+		})
 	}
+
 	return c.JSON(http.StatusOK, user)
 }
 
 func (h *Handler) logout(c echo.Context) error {
-	if err := h.service.Logout(c.Request().Context(), token(c)); err != nil {
+	if err := h.service.Logout(
+		c.Request().Context(),
+		token(c),
+	); err != nil {
 		return respondError(c, err)
 	}
-	c.SetCookie(&http.Cookie{Name: cookieName, Value: "", Path: "/api", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1})
+
+	c.SetCookie(&http.Cookie{
+		Name:     cookieName,
+		Value:    "",
+		Path:     "/api",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
+
 	return c.NoContent(http.StatusNoContent)
 }
 
@@ -102,14 +178,45 @@ func (h *Handler) rooms(c echo.Context) error {
 	if err != nil {
 		return respondError(c, err)
 	}
-	return c.JSON(http.StatusOK, map[string]any{"data": rooms})
+
+	return c.JSON(http.StatusOK, map[string]any{
+		"data": rooms,
+	})
 }
 
-func (h *Handler) room(c echo.Context) error {
-	room, err := h.service.Room(c.Request().Context(), c.Param("id"))
+func (h *Handler) availableRooms(c echo.Context) error {
+	startsAt := c.QueryParam("startsAt")
+	endsAt := c.QueryParam("endsAt")
+
+	attendees, err := strconv.Atoi(c.QueryParam("attendees"))
+	if err != nil {
+		return respondError(c, service.ErrInvalid)
+	}
+
+	rooms, err := h.service.AvailableRooms(
+		c.Request().Context(),
+		startsAt,
+		endsAt,
+		attendees,
+	)
 	if err != nil {
 		return respondError(c, err)
 	}
+
+	return c.JSON(http.StatusOK, map[string]any{
+		"data": rooms,
+	})
+}
+
+func (h *Handler) room(c echo.Context) error {
+	room, err := h.service.Room(
+		c.Request().Context(),
+		c.Param("id"),
+	)
+	if err != nil {
+		return respondError(c, err)
+	}
+
 	return c.JSON(http.StatusOK, room)
 }
 
@@ -117,28 +224,87 @@ func (h *Handler) updateRoom(c echo.Context) error {
 	var input struct {
 		Description string `json:"description"`
 	}
+
 	if err := c.Bind(&input); err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+		return c.JSON(http.StatusBadRequest, map[string]string{
+			"error": "invalid JSON",
+		})
 	}
-	room, err := h.service.UpdateRoomDescription(c.Request().Context(), c.Param("id"), input.Description)
+
+	room, err := h.service.UpdateRoomDescription(
+		c.Request().Context(),
+		c.Param("id"),
+		input.Description,
+	)
 	if err != nil {
 		return respondError(c, err)
 	}
+
 	return c.JSON(http.StatusOK, room)
 }
 
 func (h *Handler) bookings(c echo.Context) error {
-	rows, err := h.service.Bookings(c.Request().Context(), c.Param("id"))
+	rows, err := h.service.Bookings(
+		c.Request().Context(),
+		c.Param("id"),
+	)
 	if err != nil {
 		return respondError(c, err)
 	}
-	return c.JSON(http.StatusOK, map[string]any{"data": rows})
+
+	return c.JSON(http.StatusOK, map[string]any{
+		"data": rows,
+	})
+}
+
+func (h *Handler) createBooking(c echo.Context) error {
+	var input struct {
+		StartsAt string `json:"startsAt"`
+		EndsAt   string `json:"endsAt"`
+		Purpose  string `json:"purpose"`
+	}
+
+	if err := c.Bind(&input); err != nil {
+		return c.JSON(http.StatusBadRequest, map[string]string{
+			"error": "invalid JSON",
+		})
+	}
+
+	user, err := h.service.SessionUser(
+		c.Request().Context(),
+		token(c),
+	)
+	if err != nil {
+		return c.JSON(http.StatusUnauthorized, map[string]string{
+			"error": "sign in required",
+		})
+	}
+
+	booking, err := h.service.CreateBooking(
+		c.Request().Context(),
+		user.ID,
+		c.Param("id"),
+		input.StartsAt,
+		input.EndsAt,
+		input.Purpose,
+	)
+	if err != nil {
+		return respondError(c, err)
+	}
+
+	return c.JSON(http.StatusCreated, booking)
 }
 
 func (h *Handler) calendarEvents(c echo.Context) error {
-	rows, err := h.service.CalendarEvents(c.Request().Context(), c.QueryParam("date"))
+	rows, err := h.service.CalendarEvents(
+		c.Request().Context(),
+		c.QueryParam("date"),
+	)
 	if err != nil {
 		return respondError(c, err)
 	}
-	return c.JSON(http.StatusOK, map[string]any{"data": rows})
+
+	return c.JSON(http.StatusOK, map[string]any{
+		"data": rows,
+	})
 }
